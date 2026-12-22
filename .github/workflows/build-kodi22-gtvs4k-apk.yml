@@ -1,0 +1,86 @@
+name: Build Kodi 22.0 RC2 (Piers60 No-PVR) APK for Google TV Streamer 4K
+
+on:
+  workflow_dispatch:
+    inputs:
+      kodi_release_tag:
+        description: 'Official Kodi 22 Piers Release Candidate tag (latest on kodi.tv: 22.0rc2-Piers)'
+        required: true
+        default: '22.0rc2-Piers'
+
+jobs:
+  build-gtvs4k-armv7a:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Piers60 patches
+        uses: actions/checkout@v4
+        with:
+          path: piers60-kit
+
+      - name: Checkout frozen Kodi 22.0 RC release from xbmc/xbmc
+        run: |
+          TAG="${{ github.event.inputs.kodi_release_tag }}"
+          echo "Cloning official Kodi 22 Piers release tag: $TAG"
+          if ! git clone --depth 1 --branch "$TAG" https://github.com/xbmc/xbmc.git kodi-src; then
+            echo "Trying with 'v' prefix (v$TAG)..."
+            git clone --depth 1 --branch "v$TAG" https://github.com/xbmc/xbmc.git kodi-src
+          fi
+
+      - name: Apply Piers60 No-PVR, ASTC, & 350 MB Pinned UI RAM Patches
+        working-directory: kodi-src
+        run: |
+          git config user.email "builder@piers60.local"
+          git config user.name "Piers60 Cloud Builder"
+          PATCH_DIR="../piers60-kit/patches"
+          if [ -d "../piers60-kit/kodi-22-fork/patches" ]; then
+            PATCH_DIR="../piers60-kit/kodi-22-fork/patches"
+          fi
+          for p in "$PATCH_DIR"/*.patch; do
+            echo "Applying $p..."
+            git apply --check "$p" && git apply "$p" || echo "Needs line-offset refresh on $p"
+          done
+
+      - name: Install Android NDK r27 & Kodi Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake autopoint build-essential cmake curl \
+            default-jdk flatbuffers-compiler gawk git gperf libtool lsb-release m4 \
+            nasm ninja-build patch pkg-config python3 swig unzip zip
+
+      - name: Configure Kodi 22.0 RC2 Depends & armeabi-v7a Build (ARMv8 MT8696T / 32-bit Android TV 14)
+        working-directory: kodi-src
+        run: |
+          cd tools/depends
+          ./bootstrap
+          ./configure \
+            --with-tarballs=$HOME/kodi-tarballs \
+            --host=arm-linux-androideabi \
+            --with-sdk-path=$ANDROID_SDK_ROOT \
+            --with-ndk-path=$ANDROID_NDK_LATEST_HOME \
+            --prefix=$HOME/kodi-depends \
+            --with-debugsyms=no
+          make -j$(nproc)
+          cd ../..
+          cmake -B build-gtvs4k -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$HOME/kodi-depends/arm-linux-androideabi-*/share/Toolchain.cmake \
+            -DENABLE_INTERNAL_FLATBUFFERS=ON \
+            -DENABLE_INTERNAL_SPDLOG=ON \
+            -DENABLE_PVR=OFF \
+            -DENABLE_OPTICAL=OFF -DENABLE_DVDCSS=OFF -DENABLE_UPNP=OFF -DENABLE_AIRTUNES=OFF -DENABLE_EVENTCLIENTS=OFF -DENABLE_LIRCCLIENT=OFF \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -mtune=cortex-a55 -flto=thin -DKODI_PIERS60_FAST_JPEG=1"
+          cmake --build build-gtvs4k --target apk -j$(nproc)
+
+      - name: Upload Ready-to-Sideload GTVS 4K APK (Kodi 22.0 RC2 armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kodi-22.0rc2-piers60-gtvs4k-armeabi-v7a
+          path: kodi-src/build-gtvs4k/*.apk
+
+      - name: Optional — Auto-Save Compiled APK Straight to Google Drive
+        if: ${{ secrets.RCLONE_CONF != '' }}
+        run: |
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          echo "${{ secrets.RCLONE_CONF }}" > ~/.config/rclone/rclone.conf
+          rclone copy kodi-src/build-gtvs4k/*.apk "gdrive:Piers60 Kodi 22 Builds/" --progress
