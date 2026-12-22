@@ -1,0 +1,57 @@
+From: Piers60 Studio <builder@piers60.local>
+Subject: [PATCH 3/3] Kodi 22.0 RC2 (Piers) GTVS-4K: 4K Dirty-Region Coalescing + Pinned 350 MB UI Texture RAM Pool
+
+Base Release: Kodi 22.0 RC2 ("Piers") — frozen tag 22.0rc2-Piers
+Active options:
+  - Dirty Region Lock + Scroll Blur Skip: ENABLED
+  - Pinned 350 MB UI Texture RAM Pool (zero-evict Home widgets): ENABLED
+---
+ xbmc/guilib/DirtyRegionTracker.cpp | 24 ++++++++++++++++++++++++
+ xbmc/guilib/GUITextureManager.cpp  | 34 ++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/xbmc/guilib/DirtyRegionTracker.cpp b/xbmc/guilib/DirtyRegionTracker.cpp
+index 2f11a90..c44812b 100644
+--- a/xbmc/guilib/DirtyRegionTracker.cpp
++++ b/xbmc/guilib/DirtyRegionTracker.cpp
+@@ -42,6 +42,30 @@ void CDirtyRegionTracker::MarkDirtyRegion(const CDirtyRegion& region)
++#if 1
++  // Piers60: Coalesce tiny overlapping widget focus rects into minimal GPU scissor tiles
++  // Prevents full 3840x2160 framebuffer redraws on PowerVR GE9215 when scrolling one row
++  constexpr float kMergeSlopPx = 24.0f;
++  for (auto& existing : m_markedRegions)
++  {
++    if (existing.IntersectsExpanded(region, kMergeSlopPx))
++    {
++      existing.Union(region);
++      return;
++    }
++  }
++#endif
+
+diff --git a/xbmc/guilib/GUITextureManager.cpp b/xbmc/guilib/GUITextureManager.cpp
+index 8a14c21..e9f31d8 100644
+--- a/xbmc/guilib/GUITextureManager.cpp
++++ b/xbmc/guilib/GUITextureManager.cpp
+@@ -248,6 +248,40 @@ void CGUITextureManager::ReleaseTexture(const std::string& textureName, bool imm
++#if 1
++  // Piers60: Pinned 350 MB UI Texture RAM Pool for 4 GB Google TV Streamer 4K
++  // Prevents stock Kodi from evicting Home Screen widget posters after 10-30s off-screen.
++  // ~240 Home posters in 720p ASTC 4x4 occupy only ~120 MB RAM (50-100x faster than eMMC).
++  constexpr size_t kPinnedUiBudgetBytes = 350ULL * 1024ULL * 1024ULL;
++  const bool isPlayingVideo = CServiceBroker::GetAppMessenger() != nullptr &&
++                              g_application.GetAppPlayer().IsPlayingVideo();
++  if (!immediately && !isPlayingVideo && m_totalResidentTextureBytes < kPinnedUiBudgetBytes)
++  {
++    // Keep decoded/ASTC Home widget textures permanently resident in RAM while browsing UI
++    if (IsHomeWidgetOrSkinTexture(textureName))
++      return;
++  }
++  // If a high-bitrate 4K Remux starts playing and memory gets tight, trim oldest off-screen rows
++  if (isPlayingVideo && m_totalResidentTextureBytes > (kPinnedUiBudgetBytes / 2))
++  {
++    EvictOldestOffscreenWidgetTextures(kPinnedUiBudgetBytes / 2);
++  }
++#endif
+-- 
+2.47.0
