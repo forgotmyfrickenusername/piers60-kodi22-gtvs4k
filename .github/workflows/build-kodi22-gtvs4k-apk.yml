@@ -77,10 +77,3 @@ jobs:
           name: kodi-22.0rc2-piers60-gtvs4k-armeabi-v7a
           path: kodi-src/build-gtvs4k/*.apk
 
-      - name: Optional — Auto-Save Compiled APK Straight to Google Drive
-        if: ${{ secrets.RCLONE_CONF != '' }}
-        run: |
-          curl -fsSL https://rclone.org/install.sh | sudo bash
-          mkdir -p ~/.config/rclone
-          echo "${{ secrets.RCLONE_CONF }}" > ~/.config/rclone/rclone.conf
-          rclone copy kodi-src/build-gtvs4k/*.apk "gdrive:Piers60 Kodi 22 Builds/" --progress
