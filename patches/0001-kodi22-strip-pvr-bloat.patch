@@ -1,74 +1,31 @@
-From: Piers60 Studio <builder@piers60.local>
-Subject: [PATCH 1/3] Kodi 22 (Piers) GTVS-4K: Strip PVR/LiveTV/EPG & legacy daemon overhead
-
-Target: Google TV Streamer 4K (ARMv8 MT8696T / 32-bit armeabi-v7a Android TV 14 OS / PowerVR GE9215 / 4GB RAM)
-Active options:
-  - Strip PVR & EPG database: ENABLED
-  - Strip Optical/UPnP/AirTunes/LIRC: ENABLED
----
- CMakeLists.txt                       | 22 ++++++++++++++--------
- xbmc/application/Application.cpp     | 31 +++++++------------------------
- xbmc/guilib/GUIWindowManager.cpp     | 14 --------------
- 3 files changed, 21 insertions(+), 46 deletions(-)
-
-diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9e2b41f..4c18d0a 100644
---- a/CMakeLists.txt
-+++ b/CMakeLists.txt
-@@ -112,12 +112,18 @@ option(ENABLE_INTERNAL_FFMPEG "Enable internal ffmpeg" ON)
--option(ENABLE_OPTICAL "Enable optical support?" ON)
--option(ENABLE_DVDCSS "Enable libdvdcss support?" ON)
--option(ENABLE_UPNP "Enable UPnP support?" ON)
--option(ENABLE_AIRTUNES "Enable AirTunes support?" ON)
--option(ENABLE_EVENTCLIENTS "Enable event clients support?" ON)
-+option(ENABLE_PVR "Enable Live TV / PVR / EPG subsystem" OFF)
-+option(ENABLE_OPTICAL "Enable optical support?" OFF)
-+option(ENABLE_DVDCSS "Enable libdvdcss support?" OFF)
-+option(ENABLE_UPNP "Enable UPnP support?" OFF)
-+option(ENABLE_AIRTUNES "Enable AirTunes support?" OFF)
-+option(ENABLE_EVENTCLIENTS "Enable event clients support?" OFF)
-+
-+if(NOT ENABLE_PVR)
-+  add_compile_definitions(KODI_DISABLE_PVR_SUBSYSTEM=1)
-+  message(STATUS "[Piers60] PVR, Live TV, Radio, and EPG16 database stripped from build")
-+endif()
-
-diff --git a/xbmc/application/Application.cpp b/xbmc/application/Application.cpp
-index 7a19d32..3d809c4 100644
---- a/xbmc/application/Application.cpp
-+++ b/xbmc/application/Application.cpp
-@@ -518,16 +518,10 @@ bool CApplication::Initialize()
--  // Initialize PVR manager and EPG database threads
--  CServiceBroker::GetPVRManager().Init();
--  m_pvrEventLoop.Start();
-+#if !defined(KODI_DISABLE_PVR_SUBSYSTEM)
-+  CServiceBroker::GetPVRManager().Init();
-+  m_pvrEventLoop.Start();
-+#else
-+  CLog::Log(LOGINFO, "Piers60: PVR/EPG threads bypassed (0 MB RAM, 0 SQLite locks)");
-+#endif
+diff --git a/xbmc/pvr/PVRManager.cpp b/xbmc/pvr/PVRManager.cpp
+index bb546e5..163eb33 100644
+--- a/xbmc/pvr/PVRManager.cpp
++++ b/xbmc/pvr/PVRManager.cpp
+@@ -356,20 +356,16 @@ void CPVRManager::ResetProperties()
  
-@@ -842,9 +836,7 @@ void CApplication::ProcessSlow()
--  if (CServiceBroker::GetPVRManager().IsStarted())
--    CServiceBroker::GetPVRManager().Process();
-+#if !defined(KODI_DISABLE_PVR_SUBSYSTEM)
-+  if (CServiceBroker::GetPVRManager().IsStarted())
-+    CServiceBroker::GetPVRManager().Process();
-+#endif
-
-diff --git a/xbmc/guilib/GUIWindowManager.cpp b/xbmc/guilib/GUIWindowManager.cpp
-index f0821bc..9b14de0 100644
---- a/xbmc/guilib/GUIWindowManager.cpp
-+++ b/xbmc/guilib/GUIWindowManager.cpp
-@@ -214,12 +214,6 @@ void CGUIWindowManager::CreateWindows()
--  Add(new PVR::CGUIWindowPVRChannels(false));
--  Add(new PVR::CGUIWindowPVRChannels(true));
--  Add(new PVR::CGUIWindowPVRGuide(false));
--  Add(new PVR::CGUIWindowPVRRecordings(false));
--  Add(new PVR::CGUIWindowPVRTimers(false));
--  Add(new PVR::CGUIWindowPVRSearch(false));
-+#if !defined(KODI_DISABLE_PVR_SUBSYSTEM)
-+  RegisterPVRWindows();
-+#endif
--- 
-2.47.0
+ void CPVRManager::Init() const
+ {
+-  m_addons->DestroyClients();
+-
+-  // Initialize PVR client addons and start PVR manager thread.
+-  CServiceBroker::GetJobManager()->Submit(
+-      [this]
+-      {
+-        m_addons->Start();
+-        return true;
+-      },
+-      CJob::PRIORITY_DEDICATED);
++  // Piers60: Bypass PVR addon startup & background job thread (0 MB RAM, 0 EPG SQLite locks)
++  CLog::Log(LOGINFO, "Piers60: PVRManager::Init() bypassed (No-PVR GTVS-4K build)");
++  return;
+ }
+ 
+ void CPVRManager::Start()
+ {
++  // Piers60: Bypass PVR worker thread & EPG16 database initialization
++  CLog::Log(LOGINFO, "Piers60: PVRManager::Start() bypassed (No-PVR GTVS-4K build)");
++  return;
+   std::unique_lock initLock(m_startStopMutex);
+ 
+   // Prevent concurrent starts

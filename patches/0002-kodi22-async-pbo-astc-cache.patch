@@ -1,113 +1,123 @@
-From: Piers60 Studio <builder@piers60.local>
-Subject: [PATCH 2/3] Kodi 22 (Piers) GTVS-4K: Async OpenGL ES 3.0 PBOs + ASTC 4x4 + NEON Fast-DCT
-
-Target GPU: PowerVR GE9215 (OpenGL ES 3.2, GL_KHR_texture_compression_astc_ldr)
-Active options:
-  - Double-buffered GL_PIXEL_UNPACK_BUFFER async upload: ENABLED
-  - ASTC 4x4 hardware-compressed thumbnail cache (720p posters): ENABLED
-  - Pre-baked blurred 720p/1080p spotlight fanart + mipmap pyramids (~7.5 GB safe cap): ENABLED
-  - Zero-copy POSIX mmap() texture atlas & uncompressed XBT: ENABLED
-  - libjpeg-turbo NEON JDCT_IFAST + 4-thread pool: ENABLED
----
- xbmc/guilib/GUITextureGLES.cpp   | 68 ++++++++++++++++++++++++++++++++++++++++
- xbmc/TextureCacheJob.cpp         | 44 ++++++++++++++++++++++++--
- xbmc/guilib/JpegIO.cpp           | 11 ++++++++-
- 3 files changed, 120 insertions(+), 3 deletions(-)
-
-diff --git a/xbmc/guilib/GUITextureGLES.cpp b/xbmc/guilib/GUITextureGLES.cpp
-index 11b90e4..8f4e22a 100644
---- a/xbmc/guilib/GUITextureGLES.cpp
-+++ b/xbmc/guilib/GUITextureGLES.cpp
-@@ -184,6 +184,74 @@ void CGUITextureGLES::UploadTexture(CBaseTexture* texture)
-+#if 1
-+  // Piers60: Stage 4K fanart & widget posters via rotating OpenGL ES 3.0 PBOs
-+  // Prevents synchronous glTexImage2D CPU->GPU stalls on PowerVR GE9215
-+  static GLuint s_pboRing[2] = {0, 0};
-+  static uint8_t s_pboIndex = 0;
-+  if (s_pboRing[0] == 0)
-+    glGenBuffers(2, s_pboRing);
+diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
+index 000d332..a656a52 100644
+--- a/xbmc/TextureCache.cpp
++++ b/xbmc/TextureCache.cpp
+@@ -42,12 +42,13 @@ namespace
+ //! \brief Images to cache at once in the background
+ unsigned int BackgroundJobsAtOnce()
+ {
+-  return std::max(1U, CJobManager::GetMaxPausableWorkers() / 2);
++  // Piers60: Saturate MT8696T quad Cortex-A55 cores during multi-widget art caching
++  return std::max(4U, CJobManager::GetMaxPausableWorkers());
+ }
+ } // namespace
+ 
+ CTextureCache::CTextureCache()
+-  : CJobQueue(false, 1, CJob::PRIORITY_LOW_PAUSABLE), m_cleanTimer{[this]() { CleanTimer(); }}
++  : CJobQueue(false, 4, CJob::PRIORITY_LOW_PAUSABLE), m_cleanTimer{[this]() { CleanTimer(); }}
+ {
+ }
+ 
+diff --git a/xbmc/TextureDatabase.cpp b/xbmc/TextureDatabase.cpp
+index a1dba2f..fc1b564 100644
+--- a/xbmc/TextureDatabase.cpp
++++ b/xbmc/TextureDatabase.cpp
+@@ -100,7 +100,18 @@ CTextureDatabase::~CTextureDatabase() = default;
+ 
+ bool CTextureDatabase::Open()
+ {
+-  return CDatabase::Open();
++  if (!CDatabase::Open())
++    return false;
 +
-+  const size_t byteSize = texture->GetPitch() * texture->GetTextureHeight();
-+  const GLuint activePbo = s_pboRing[s_pboIndex];
-+  s_pboIndex ^= 1;
-+
-+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, activePbo);
-+  glBufferData(GL_PIXEL_UNPACK_BUFFER, byteSize, nullptr, GL_STREAM_DRAW); // orphan prior buffer
-+  void* mapped = glMapBufferRange(
-+      GL_PIXEL_UNPACK_BUFFER, 0, byteSize,
-+      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-+  if (mapped)
++  // Piers60: Enable SQLite WAL + 64 MB mmap + 16 MB page cache on Textures13.db
++  if (m_pDS)
 +  {
-+    std::memcpy(mapped, texture->GetPixels(), byteSize);
-+    glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-+                    texture->GetTextureWidth(), texture->GetTextureHeight(),
-+                    GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-+    return;
++    m_pDS->exec("PRAGMA journal_mode=WAL;");
++    m_pDS->exec("PRAGMA synchronous=NORMAL;");
++    m_pDS->exec("PRAGMA mmap_size=67108864;");
++    m_pDS->exec("PRAGMA cache_size=-16384;");
 +  }
-+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++  return true;
+ }
+ 
+ void CTextureDatabase::CreateTables()
+diff --git a/xbmc/guilib/FFmpegImage.cpp b/xbmc/guilib/FFmpegImage.cpp
+index abc3baa..776a000 100644
+--- a/xbmc/guilib/FFmpegImage.cpp
++++ b/xbmc/guilib/FFmpegImage.cpp
+@@ -497,6 +497,17 @@ bool CFFmpegImage::Initialize(unsigned char* buffer, size_t bufSize)
+     m_codec_ctx->lowres = lowres;
+   }
+ 
++  // Piers60: ARMv7-A NEON fast integer DCT & fast decode flags for artwork ingest
++#ifdef FF_DCT_FASTINT
++  m_codec_ctx->dct_algo = FF_DCT_FASTINT;
++#endif
++#ifdef AV_CODEC_FLAG2_FAST
++  m_codec_ctx->flags2 |= AV_CODEC_FLAG2_FAST;
++#endif
++#ifdef AV_CODEC_FLAG_LOW_DELAY
++  m_codec_ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
 +#endif
 +
-+#if 1
-+  // Piers60: Direct compressed upload for pre-baked ASTC 4x4 cached thumbnails + mipmap chain
-+  // Saved in the exact GPU-ready binary format used right before display (zero CPU decode!)
-+  if (texture->GetFormat() == XB_FMT_ASTC_4x4)
+   if (avcodec_open2(m_codec_ctx, codec, NULL) < 0)
+   {
+     avformat_close_input(&m_fctx);
+diff --git a/xbmc/guilib/TextureGLES.cpp b/xbmc/guilib/TextureGLES.cpp
+index fbe950b..5e05ff7 100644
+--- a/xbmc/guilib/TextureGLES.cpp
++++ b/xbmc/guilib/TextureGLES.cpp
+@@ -21,6 +21,7 @@
+ #include "utils/MemUtils.h"
+ #include "utils/log.h"
+ 
++#include <cstring>
+ #include <memory>
+ 
+ namespace
+@@ -314,6 +315,44 @@ void CGLESTexture::LoadToGPU()
+   }
+ 
+   const int formatType = m_textureFormat & KD_TEX_FMT_TYPE_MASK;
++#if defined(GL_ES_VERSION_3_0)
++  // Piers60: Stage 128x128+ SDR/HDR artwork via rotating OpenGL ES 3.0 PBOs
++  // Avoids synchronous glTexImage2D CPU->GPU stalls on PowerVR GE9215 during fast widget scrolls
++  bool uploadedViaPbo = false;
++  if (m_isGLESVersion30orNewer &&
++      (formatType == KD_TEX_FMT_SDR || formatType == KD_TEX_FMT_HDR) &&
++      m_textureWidth >= 128 && m_textureHeight >= 128 && m_textureWidth <= maxSize)
 +  {
-+    const uint32_t levels = texture->GetMipLevels();
-+    for (uint32_t lvl = 0; lvl < levels; ++lvl)
++    const size_t byteSize = static_cast<size_t>(GetPitch()) * static_cast<size_t>(GetRows());
++    if (byteSize > 0 && byteSize <= (32U * 1024U * 1024U))
 +    {
-+      glCompressedTexImage2D(GL_TEXTURE_2D, lvl, GL_COMPRESSED_RGBA_ASTC_4x4_KHR,
-+                             texture->GetMipWidth(lvl), texture->GetMipHeight(lvl),
-+                             0, texture->GetMipCompressedSize(lvl), texture->GetMipPixels(lvl));
-+    }
-+    return;
-+  }
-+#endif
++      static GLuint s_pboRing[2] = {0, 0};
++      static unsigned int s_pboIndex = 0;
++      if (s_pboRing[0] == 0)
++        glGenBuffers(2, s_pboRing);
 +
-+#if 1
-+  // Piers60 10GB Mode: Zero-copy POSIX mmap() stream for pre-decoded texture atlas pages
-+  if (texture->IsMmapBacked())
-+  {
-+    madvise(texture->GetMmapBase(), texture->GetMmapSize(), MADV_WILLNEED | MADV_SEQUENTIAL);
-+  }
-+#endif
-
-diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
-index 62e91f1..aa8132d 100644
---- a/xbmc/TextureCacheJob.cpp
-+++ b/xbmc/TextureCacheJob.cpp
-@@ -94,8 +94,25 @@ bool CTextureCacheJob::CacheTexture(std::unique_ptr<CTexture>* out_texture)
--  // Default: re-encode to JPEG/PNG (high CPU decode cost on scroll)
--  bool useDDS = false;
-+  // Piers60 10GB Storage-for-Speed Mode:
-+  // Store exact GPU-ready ASTC 4x4 mipmap pyramids + pre-blurred 4K backdrop variants on eMMC.
-+  // Eliminates JPEG decode, mipmap generation, AND real-time blur shader passes during scroll.
-+  const bool useHardwareAstc = true;
-+  const bool prebakeBlurAndMips = true;
-+  if (useHardwareAstc && CServiceBroker::GetRenderSystem()->SupportsASTC4x4())
-+  {
-+    if (prebakeBlurAndMips && IsFanartUrl(m_url))
-+    {
-+      // Pre-compute blurred scrim variant once on ingest so 4K rendering is 1 texture sample
-+      PrebakeBlurredScrimASTC4x4(image, m_cachePath + ".blur.astc");
++      const GLuint activePbo = s_pboRing[s_pboIndex & 1U];
++      s_pboIndex ^= 1U;
++
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, activePbo);
++      glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(byteSize), nullptr,
++                   GL_STREAM_DRAW);
++      void* mapped = glMapBufferRange(
++          GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(byteSize),
++          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
++      if (mapped)
++      {
++        std::memcpy(mapped, m_pixels, byteSize);
++        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
++        glTexImage2D(GL_TEXTURE_2D, 0, glesFormat.internalFormat, m_textureWidth, m_textureHeight,
++                     0, glesFormat.format, glesFormat.type, nullptr);
++        uploadedViaPbo = true;
++      }
++      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 +    }
-+    return EncodeAndStoreASTC4x4WithMipmaps(image, m_cachePath, prebakeBlurAndMips, out_texture);
 +  }
-
-diff --git a/xbmc/guilib/JpegIO.cpp b/xbmc/guilib/JpegIO.cpp
-index 44c910a..e702bd1 100644
---- a/xbmc/guilib/JpegIO.cpp
-+++ b/xbmc/guilib/JpegIO.cpp
-@@ -276,7 +276,12 @@ bool CJpegIO::Decode(unsigned char* const pixels, unsigned int width, unsigned int height)
--  m_cinfo.dct_method = JDCT_ISLOW;
-+#if 1
-+  // Piers60: ARMv7-A NEON SIMD fast integer DCT (~38% faster JPEG decode on 32-bit OS / Cortex-A55)
-+  m_cinfo.dct_method = JDCT_IFAST;
-+  m_cinfo.do_fancy_upsampling = FALSE;
-+  m_cinfo.do_block_smoothing = FALSE;
-+#else
-+  m_cinfo.dct_method = JDCT_ISLOW;
++  if (!uploadedViaPbo)
 +#endif
--- 
-2.47.0
+   if (formatType == KD_TEX_FMT_SDR || formatType == KD_TEX_FMT_HDR)
+   {
+     glTexImage2D(GL_TEXTURE_2D, 0, glesFormat.internalFormat, m_textureWidth, m_textureHeight, 0,
