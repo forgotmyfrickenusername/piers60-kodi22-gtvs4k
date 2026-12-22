@@ -20,6 +20,7 @@ jobs:
 
       - name: Checkout frozen Kodi 22.0 RC release from xbmc/xbmc
         run: |
+          set -euo pipefail
           TAG="${{ github.event.inputs.kodi_release_tag }}"
           echo "Cloning official Kodi 22 Piers release tag: $TAG"
           if ! git clone --depth 1 --branch "$TAG" https://github.com/xbmc/xbmc.git kodi-src; then
@@ -27,53 +28,118 @@ jobs:
             git clone --depth 1 --branch "v$TAG" https://github.com/xbmc/xbmc.git kodi-src
           fi
 
-      - name: Apply Piers60 No-PVR, ASTC, & 350 MB Pinned UI RAM Patches
+      - name: Apply & Verify Piers60 C++ Patches (Fail-Fast — Never Builds Stock Silently)
         working-directory: kodi-src
         run: |
+          set -euo pipefail
           git config user.email "builder@piers60.local"
           git config user.name "Piers60 Cloud Builder"
-          PATCH_DIR="../piers60-kit/patches"
-          if [ -d "../piers60-kit/kodi-22-fork/patches" ]; then
-            PATCH_DIR="../piers60-kit/kodi-22-fork/patches"
-          fi
-          for p in "$PATCH_DIR"/*.patch; do
-            echo "Applying $p..."
-            git apply --check "$p" && git apply "$p" || echo "Needs line-offset refresh on $p"
-          done
 
-      - name: Install Android NDK r27 & Kodi Build Dependencies
+          if [ -f "../piers60-kit/apply-piers60-patches.py" ]; then
+            python3 "../piers60-kit/apply-piers60-patches.py" .
+          elif [ -f "../piers60-kit/kodi-22-fork/apply-piers60-patches.py" ]; then
+            python3 "../piers60-kit/kodi-22-fork/apply-piers60-patches.py" .
+          else
+            PATCH_DIR="../piers60-kit/patches"
+            if [ -d "../piers60-kit/kodi-22-fork/patches" ]; then
+              PATCH_DIR="../piers60-kit/kodi-22-fork/patches"
+            fi
+            shopt -s nullglob
+            PATCH_FILES=("$PATCH_DIR"/*.patch)
+            if [ ${#PATCH_FILES[@]} -eq 0 ]; then
+              echo "ERROR: No .patch files found in $PATCH_DIR!" >&2
+              exit 1
+            fi
+            for p in "${PATCH_FILES[@]}"; do
+              if ! grep -q '^diff --git ' "$p"; then
+                echo "Skipping empty/disabled patch: $p"
+                continue
+              fi
+              echo "Verifying & applying $p..."
+              git apply --check "$p"
+              git apply "$p"
+            done
+          fi
+
+          echo "=== Verifying non-empty Piers60 source diff ==="
+          git diff --stat
+          if [ -z "$(git diff --stat)" ]; then
+            echo "ERROR: git diff is empty — refusing to build stock unpatched Kodi!" >&2
+            exit 1
+          fi
+
+      - name: Install Android NDK & Kodi Build Dependencies (including libcurl4-openssl-dev)
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y autoconf automake autopoint build-essential cmake curl \
-            default-jdk flatbuffers-compiler gawk git gperf libtool lsb-release m4 \
-            libcurl4-openssl-dev nasm ninja-build patch pkg-config python3 swig unzip zip
+            default-jdk flatbuffers-compiler gawk git gperf libcurl4-openssl-dev libssl-dev \
+            libtool lsb-release m4 nasm ninja-build patch pkg-config python3 swig unzip zip zlib1g-dev
+
+      - name: Ensure Android Debug Keystore Exists for APK Signing
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkey -keystore "$HOME/.android/debug.keystore" -v -alias androiddebugkey \
+              -dname "CN=Android Debug,O=Android,C=US" -keypass android -storepass android \
+              -keyalg RSA -keysize 2048 -validity 10000 -noprompt
+          fi
 
       - name: Configure Kodi 22.0 RC2 Depends & armeabi-v7a Build (ARMv8 MT8696T / 32-bit Android TV 14)
         working-directory: kodi-src
         run: |
+          set -euo pipefail
           cd tools/depends
           ./bootstrap
           ./configure \
-            --with-tarballs=$HOME/kodi-tarballs \
+            --with-tarballs="$HOME/kodi-tarballs" \
             --host=arm-linux-androideabi \
-            --with-sdk-path=$ANDROID_SDK_ROOT \
-            --with-ndk-path=$ANDROID_NDK_LATEST_HOME \
-            --prefix=$HOME/kodi-depends \
-            --with-debugsyms=no
-          make -j$(nproc)
+            --with-sdk-path="$ANDROID_SDK_ROOT" \
+            --with-ndk-path="$ANDROID_NDK_LATEST_HOME" \
+            --prefix="$HOME/kodi-depends" \
+            --enable-debug=no
+          make -j"$(nproc)"
           cd ../..
-          cmake -B build-gtvs4k -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE=$HOME/kodi-depends/arm-linux-androideabi-*/share/Toolchain.cmake \
-            -DENABLE_INTERNAL_FLATBUFFERS=ON \
-            -DENABLE_INTERNAL_SPDLOG=ON \
-            -DENABLE_PVR=OFF \
-            -DENABLE_OPTICAL=OFF -DENABLE_DVDCSS=OFF -DENABLE_UPNP=OFF -DENABLE_AIRTUNES=OFF -DENABLE_EVENTCLIENTS=OFF -DENABLE_LIRCCLIENT=OFF \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp -mtune=cortex-a55 -flto=thin -DKODI_PIERS60_FAST_JPEG=1"
-          cmake --build build-gtvs4k --target apk -j$(nproc)
+
+          TOOLCHAIN=$(ls -d "$HOME"/kodi-depends/arm-linux-androideabi-*/share/Toolchain.cmake | head -n1)
+          if [ -z "$TOOLCHAIN" ] || [ ! -f "$TOOLCHAIN" ]; then
+            echo "ERROR: Could not locate Toolchain.cmake under $HOME/kodi-depends/" >&2
+            ls -la "$HOME/kodi-depends/" || true
+            exit 1
+          fi
+          echo "Using verified Toolchain.cmake: $TOOLCHAIN"
+
+          make -C tools/depends/target/cmakebuildsys \
+            GEN=Ninja \
+            Configuration=Release \
+            BUILD_DIR="$PWD/build-gtvs4k" \
+            CMAKE_EXTRA_ARGUMENTS="-DENABLE_TESTING=OFF -DENABLE_OPTICAL=OFF -DENABLE_DVDCSS=OFF -DENABLE_UPNP=OFF -DENABLE_AIRTUNES=OFF -DENABLE_EVENTCLIENTS=OFF"
+
+          cmake --build build-gtvs4k -j"$(nproc)"
+          cmake --build build-gtvs4k --target apk -j"$(nproc)"
+
+          echo "=== Built APK files ==="
+          find . -maxdepth 3 -name "*.apk" -ls
 
       - name: Upload Ready-to-Sideload GTVS 4K APK (Kodi 22.0 RC2 armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
           name: kodi-22.0rc2-piers60-gtvs4k-armeabi-v7a
-          path: kodi-src/build-gtvs4k/*.apk
+          path: |
+            kodi-src/*.apk
+            kodi-src/build-gtvs4k/*.apk
+          if-no-files-found: error
 
+      - name: Optional — Auto-Save Compiled APK Straight to Google Drive
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then
+            echo "Skipping optional Google Drive rclone upload (no RCLONE_CONF secret set)."
+            exit 0
+          fi
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+          find kodi-src -maxdepth 3 -name "*.apk" -exec rclone copy {} "gdrive:Piers60 Kodi 22 Builds/" --progress \;
