@@ -1,4 +1,4 @@
-name: Build Kodi 22.0 RC2 (Piers60 No-PVR) APK for Google TV Streamer 4K
+name: Build Kodi 22.0 RC2 (Piers60 V2 · PowerVR ASTC 6x6 + 300MB Pool) APK for GTVS 4K
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: Checkout Piers60 patches
+      - name: Checkout Piers60 V2 patches
         uses: actions/checkout@v4
         with:
           path: piers60-kit
@@ -28,12 +28,12 @@ jobs:
             git clone --depth 1 --branch "v$TAG" https://github.com/xbmc/xbmc.git kodi-src
           fi
 
-      - name: Apply & Verify Piers60 C++ Patches (Fail-Fast — Never Builds Stock Silently)
+      - name: Apply & Verify Piers60 V2 C++ Patches (Fail-Fast — Never Builds Stock Silently)
         working-directory: kodi-src
         run: |
           set -euo pipefail
           git config user.email "builder@piers60.local"
-          git config user.name "Piers60 Cloud Builder"
+          git config user.name "Piers60 V2 Cloud Builder"
 
           if [ -f "../piers60-kit/apply-piers60-patches.py" ]; then
             python3 "../piers60-kit/apply-piers60-patches.py" .
@@ -61,7 +61,7 @@ jobs:
             done
           fi
 
-          echo "=== Verifying non-empty Piers60 source diff ==="
+          echo "=== Verifying non-empty Piers60 V2 source diff ==="
           git diff --stat
           if [ -z "$(git diff --stat)" ]; then
             echo "ERROR: git diff is empty — refusing to build stock unpatched Kodi!" >&2
@@ -86,7 +86,7 @@ jobs:
               -keyalg RSA -keysize 2048 -validity 10000 -noprompt
           fi
 
-      - name: Configure Kodi 22.0 RC2 Depends & armeabi-v7a Build (ARMv8 MT8696T / 32-bit Android TV 14)
+      - name: Build Kodi 22.0 RC2 Depends + ARM astc-encoder 5.1.0 + armeabi-v7a V2 APK (GTVS 4K)
         working-directory: kodi-src
         run: |
           set -euo pipefail
@@ -108,7 +108,30 @@ jobs:
             ls -la "$HOME/kodi-depends/" || true
             exit 1
           fi
+          DEPENDS_PREFIX=$(dirname "$(dirname "$TOOLCHAIN")")
           echo "Using verified Toolchain.cmake: $TOOLCHAIN"
+          echo "Depends prefix: $DEPENDS_PREFIX"
+
+          echo "=== Cross-compiling ARM astc-encoder 5.1.0 (PowerVR GE9215 ASTC 6x6 encoder) ==="
+          rm -rf "$PWD/astc-encoder" "$PWD/astc-build"
+          git clone --depth 1 --branch 5.1.0 https://github.com/ARM-software/astc-encoder.git "$PWD/astc-encoder"
+          cmake -S "$PWD/astc-encoder" -B "$PWD/astc-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DASTCENC_ISA_NONE=ON \
+            -DASTCENC_CLI=OFF \
+            -DASTCENC_UNITTEST=OFF \
+            -DASTCENC_SHAREDLIB=OFF
+          cmake --build "$PWD/astc-build" -j"$(nproc)"
+          ASTC_LIB=$(find "$PWD/astc-build" -name "libastcenc*.a" | head -n1)
+          if [ -z "$ASTC_LIB" ] || [ ! -f "$ASTC_LIB" ]; then
+            echo "ERROR: Failed to produce libastcenc static library!" >&2
+            exit 1
+          fi
+          mkdir -p "$DEPENDS_PREFIX/lib" "$DEPENDS_PREFIX/include"
+          cp "$ASTC_LIB" "$DEPENDS_PREFIX/lib/libastcenc.a"
+          cp "$PWD/astc-encoder/Source/astcenc.h" "$DEPENDS_PREFIX/include/astcenc.h"
+          echo "Installed PowerVR ASTC 6x6 encoder: $DEPENDS_PREFIX/lib/libastcenc.a"
 
           make -C tools/depends/target/cmakebuildsys \
             GEN=Ninja \
@@ -119,13 +142,13 @@ jobs:
           cmake --build build-gtvs4k -j"$(nproc)"
           cmake --build build-gtvs4k --target apk -j"$(nproc)"
 
-          echo "=== Built APK files ==="
+          echo "=== Built Piers60 V2 APK files ==="
           find . -maxdepth 3 -name "*.apk" -ls
 
-      - name: Upload Ready-to-Sideload GTVS 4K APK (Kodi 22.0 RC2 armeabi-v7a)
+      - name: Upload Ready-to-Sideload GTVS 4K V2 APK (Kodi 22.0 RC2 armeabi-v7a)
         uses: actions/upload-artifact@v4
         with:
-          name: kodi-22.0rc2-piers60-gtvs4k-armeabi-v7a
+          name: kodi-22.0rc2-piers60-v2-gtvs4k-armeabi-v7a
           path: |
             kodi-src/*.apk
             kodi-src/build-gtvs4k/*.apk
