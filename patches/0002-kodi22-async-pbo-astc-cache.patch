@@ -1,3 +1,24 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5b0432c..51b95ab 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -204,6 +204,16 @@ set(THREADS_PREFER_PTHREAD_FLAG ON)
+ find_package(Threads REQUIRED ${SEARCH_QUIET})
+ list(APPEND DEPLIBS ${CMAKE_THREAD_LIBS_INIT})
+ 
++# Piers60 V2: Link ARM astc-encoder static lib for PowerVR GE9215 hardware ASTC 6x6 + mipmap cache
++find_library(PIERS60_ASTCENC_LIB NAMES astcenc astcenc-none-static)
++find_path(PIERS60_ASTCENC_INCLUDE NAMES astcenc.h)
++if(PIERS60_ASTCENC_LIB AND PIERS60_ASTCENC_INCLUDE)
++  message(STATUS "Piers60 V2: Hardware ASTC 6x6 encoder enabled (${PIERS60_ASTCENC_LIB})")
++  list(APPEND INCLUDES ${PIERS60_ASTCENC_INCLUDE})
++  list(APPEND DEPLIBS ${PIERS60_ASTCENC_LIB})
++  add_compile_definitions(PIERS60_HAS_ASTCENC=1)
++endif()
++
+ # Clean any existing generated build dir cmake files
+ file(REMOVE ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/ExportFiles.cmake)
+ file(REMOVE ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/GeneratedPackSkins.cmake)
 diff --git a/xbmc/TextureCache.cpp b/xbmc/TextureCache.cpp
 index 000d332..a656a52 100644
 --- a/xbmc/TextureCache.cpp
@@ -64,8 +85,123 @@ index abc3baa..776a000 100644
    if (avcodec_open2(m_codec_ctx, codec, NULL) < 0)
    {
      avformat_close_input(&m_fctx);
+diff --git a/xbmc/guilib/TextureBase.h b/xbmc/guilib/TextureBase.h
+index 08a8e81..64b2739 100644
+--- a/xbmc/guilib/TextureBase.h
++++ b/xbmc/guilib/TextureBase.h
+@@ -14,6 +14,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ /*!
+ \ingroup textures
+@@ -104,6 +105,15 @@ protected:
+   uint32_t m_originalWidth{0}; ///< original image width before scaling or cropping
+   uint32_t m_originalHeight{0}; ///< original image height before scaling or cropping
+ 
++  struct Piers60AstcMip
++  {
++    uint32_t width{0};
++    uint32_t height{0};
++    uint32_t offset{0};
++    uint32_t byteSize{0};
++  };
++  std::vector<Piers60AstcMip> m_astcMips;
++
+   uint8_t* m_pixels{nullptr};
+   bool m_loadedToGPU{false};
+ 
+diff --git a/xbmc/guilib/Texture.cpp b/xbmc/guilib/Texture.cpp
+index 425f7d0..f0d5f32 100644
+--- a/xbmc/guilib/Texture.cpp
++++ b/xbmc/guilib/Texture.cpp
+@@ -161,6 +161,82 @@ bool CTexture::LoadFromFileInternal(const std::string& texturePath,
+     return false;
+   }
+ 
++  // Piers60 V2: Zero-CPU-decode PowerVR GE9215 hardware ASTC 6x6 + mipmap cache loader (.astc6)
++  if (URIUtils::HasExtension(texturePath, ".astc6"))
++  {
++    XFILE::CFile astcFile;
++    std::vector<uint8_t> raw;
++    if (astcFile.LoadFile(texturePath, raw) > 24 &&
++        raw[0] == 'P' && raw[1] == '6' && raw[2] == '0' && raw[3] == 'A')
++    {
++      uint32_t hdr[5] = {};
++      std::memcpy(hdr, raw.data() + 4, sizeof(hdr));
++      const uint32_t w = hdr[0];
++      const uint32_t h = hdr[1];
++      const uint32_t hasAlpha = hdr[2];
++      const uint32_t mipCount = hdr[3];
++      if (w > 0 && h > 0 && mipCount >= 1 && mipCount <= 8)
++      {
++        std::vector<Piers60AstcMip> mips;
++        mips.reserve(mipCount);
++        size_t cursor = 24;
++        size_t totalBlockBytes = 0;
++        bool valid = true;
++        for (uint32_t level = 0; level < mipCount; ++level)
++        {
++          if (cursor + 12 > raw.size())
++          {
++            valid = false;
++            break;
++          }
++          uint32_t mipHdr[3] = {};
++          std::memcpy(mipHdr, raw.data() + cursor, sizeof(mipHdr));
++          cursor += 12;
++          const uint32_t mipW = mipHdr[0];
++          const uint32_t mipH = mipHdr[1];
++          const uint32_t byteSize = mipHdr[2];
++          if (mipW == 0 || mipH == 0 || byteSize == 0 || cursor + byteSize > raw.size())
++          {
++            valid = false;
++            break;
++          }
++          Piers60AstcMip mip;
++          mip.width = mipW;
++          mip.height = mipH;
++          mip.offset = static_cast<uint32_t>(totalBlockBytes);
++          mip.byteSize = byteSize;
++          mips.push_back(mip);
++          cursor += byteSize;
++          totalBlockBytes += byteSize;
++        }
++        if (valid && totalBlockBytes > 0)
++        {
++          KODI::MEMORY::AlignedFree(m_pixels);
++          m_pixels = static_cast<unsigned char*>(KODI::MEMORY::AlignedMalloc(totalBlockBytes + 32, 32));
++          if (m_pixels != nullptr)
++          {
++            size_t readCursor = 24;
++            for (const auto& mip : mips)
++            {
++              readCursor += 12;
++              std::memcpy(m_pixels + mip.offset, raw.data() + readCursor, mip.byteSize);
++              readCursor += mip.byteSize;
++            }
++            m_astcMips = std::move(mips);
++            m_imageWidth = m_textureWidth = m_originalWidth = w;
++            m_imageHeight = m_textureHeight = m_originalHeight = h;
++            m_textureFormat = KD_TEX_FMT_ASTC_LDR_6x6;
++            m_textureAlpha = hasAlpha ? KD_TEX_ALPHA_STRAIGHT : KD_TEX_ALPHA_OPAQUE;
++            m_textureSwizzle = KD_TEX_SWIZ_RGBA;
++            m_mipmapping = (m_astcMips.size() > 1);
++            return true;
++          }
++        }
++      }
++    }
++    return false;
++  }
++
+   // Read image into memory to use our vfs
+   XFILE::CFile file;
+   std::vector<uint8_t> buf;
 diff --git a/xbmc/guilib/TextureGLES.cpp b/xbmc/guilib/TextureGLES.cpp
-index fbe950b..5e05ff7 100644
+index fbe950b..417a228 100644
 --- a/xbmc/guilib/TextureGLES.cpp
 +++ b/xbmc/guilib/TextureGLES.cpp
 @@ -21,6 +21,7 @@
@@ -76,13 +212,12 @@ index fbe950b..5e05ff7 100644
  #include <memory>
  
  namespace
-@@ -314,6 +315,44 @@ void CGLESTexture::LoadToGPU()
+@@ -314,17 +315,73 @@ void CGLESTexture::LoadToGPU()
    }
  
    const int formatType = m_textureFormat & KD_TEX_FMT_TYPE_MASK;
 +#if defined(GL_ES_VERSION_3_0)
-+  // Piers60: Stage 128x128+ SDR/HDR artwork via rotating OpenGL ES 3.0 PBOs
-+  // Avoids synchronous glTexImage2D CPU->GPU stalls on PowerVR GE9215 during fast widget scrolls
++  // Piers60 V2: Stage 128x128+ SDR/HDR artwork via rotating OpenGL ES 3.0 PBOs
 +  bool uploadedViaPbo = false;
 +  if (m_isGLESVersion30orNewer &&
 +      (formatType == KD_TEX_FMT_SDR || formatType == KD_TEX_FMT_HDR) &&
@@ -121,3 +256,220 @@ index fbe950b..5e05ff7 100644
    if (formatType == KD_TEX_FMT_SDR || formatType == KD_TEX_FMT_HDR)
    {
      glTexImage2D(GL_TEXTURE_2D, 0, glesFormat.internalFormat, m_textureWidth, m_textureHeight, 0,
+                  glesFormat.format, glesFormat.type, m_pixels);
+   }
++  else if (!m_astcMips.empty())
++  {
++    // Piers60 V2: Upload pre-baked PowerVR GE9215 ASTC 6x6 mipmap chain directly to GPU VRAM
++    for (GLint level = 0; level < static_cast<GLint>(m_astcMips.size()); ++level)
++    {
++      const auto& mip = m_astcMips[level];
++      glCompressedTexImage2D(GL_TEXTURE_2D, level, glesFormat.internalFormat, mip.width,
++                             mip.height, 0, static_cast<GLsizei>(mip.byteSize),
++                             m_pixels + mip.offset);
++    }
++#if defined(GL_ES_VERSION_3_0)
++    if (m_isGLESVersion30orNewer)
++    {
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL,
++                      static_cast<GLint>(m_astcMips.size()) - 1);
++    }
++#endif
++  }
+   else
+   {
+     glCompressedTexImage2D(GL_TEXTURE_2D, 0, glesFormat.internalFormat, m_textureWidth,
+                            m_textureHeight, 0, GetPitch() * GetRows(), m_pixels);
+   }
+-  if (IsMipmapped())
++  if (IsMipmapped() && m_astcMips.empty())
+   {
+     glGenerateMipmap(GL_TEXTURE_2D);
+   }
+diff --git a/xbmc/TextureCacheJob.cpp b/xbmc/TextureCacheJob.cpp
+index 212d777..c92e896 100644
+--- a/xbmc/TextureCacheJob.cpp
++++ b/xbmc/TextureCacheJob.cpp
+@@ -132,6 +132,22 @@ bool CTextureCacheJob::CacheTexture()
+   std::unique_ptr<CTexture> texture = LoadImage(imageURL, maxWidth, maxHeight);
+   if (texture)
+   {
++#ifdef PIERS60_HAS_ASTCENC
++    // Piers60 V2: Cache >=128x128 artwork directly as PowerVR hardware ASTC 6x6 + mipmaps (.astc6)
++    if (texture->GetWidth() >= 128 && texture->GetHeight() >= 128)
++    {
++      m_details.file = m_cachePath + ".astc6";
++      unsigned int cached_width = 0;
++      unsigned int cached_height = 0;
++      if (CPicture::CacheTexture(texture.get(), cached_width, cached_height,
++                                 CTextureCache::GetCachedPath(m_details.file)))
++      {
++        m_details.width = cached_width;
++        m_details.height = cached_height;
++        return true;
++      }
++    }
++#endif
+     if (texture->HasAlpha())
+       m_details.file = m_cachePath + ".png";
+     else
+diff --git a/xbmc/pictures/Picture.cpp b/xbmc/pictures/Picture.cpp
+index 0f3154a..3833bd0 100644
+--- a/xbmc/pictures/Picture.cpp
++++ b/xbmc/pictures/Picture.cpp
+@@ -22,6 +22,12 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <cstring>
++#include <vector>
++
++#ifdef PIERS60_HAS_ASTCENC
++#include <astcenc.h>
++#endif
+ 
+ extern "C" {
+ #include <libswscale/swscale.h>
+@@ -67,6 +73,141 @@ bool CPicture::CreateThumbnailFromSurface(const unsigned char* buffer,
+   CLog::Log(LOGDEBUG, "encoding image '{}' size {}x{}", CURL::GetRedacted(thumbFile), width,
+             height);
+ 
++#ifdef PIERS60_HAS_ASTCENC
++  if (URIUtils::HasExtension(thumbFile, ".astc6"))
++  {
++    if (!buffer || width < 16 || height < 16 || stride < width * 4)
++      return false;
++
++    const uint32_t baseW = static_cast<uint32_t>(width);
++    const uint32_t baseH = static_cast<uint32_t>(height);
++
++    std::vector<uint8_t> curRgba(static_cast<size_t>(baseW) * baseH * 4U);
++    bool detectedAlpha = false;
++    for (uint32_t y = 0; y < baseH; ++y)
++    {
++      const uint8_t* src = buffer + static_cast<size_t>(y) * static_cast<size_t>(stride);
++      uint8_t* dst = curRgba.data() + static_cast<size_t>(y) * baseW * 4U;
++      for (uint32_t x = 0; x < baseW; ++x)
++      {
++        dst[x * 4U + 0U] = src[x * 4U + 2U];
++        dst[x * 4U + 1U] = src[x * 4U + 1U];
++        dst[x * 4U + 2U] = src[x * 4U + 0U];
++        const uint8_t a = src[x * 4U + 3U];
++        dst[x * 4U + 3U] = a;
++        if (a < 254U)
++          detectedAlpha = true;
++      }
++    }
++
++    astcenc_config cfg{};
++    if (astcenc_config_init(ASTCENC_PRF_LDR, 6, 6, 1, ASTCENC_PRE_FAST, 0, &cfg) != ASTCENC_SUCCESS)
++      return false;
++
++    astcenc_context* ctx = nullptr;
++    if (astcenc_context_alloc(&cfg, 1, &ctx) != ASTCENC_SUCCESS || !ctx)
++      return false;
++
++    static constexpr astcenc_swizzle kIdentitySwizzle{
++        ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
++
++    struct AstcMipBlob
++    {
++      uint32_t w;
++      uint32_t h;
++      std::vector<uint8_t> blocks;
++    };
++    std::vector<AstcMipBlob> mips;
++    uint32_t mipW = baseW;
++    uint32_t mipH = baseH;
++
++    for (unsigned int level = 0; level < 5U; ++level)
++    {
++      const uint32_t blocksX = (mipW + 5U) / 6U;
++      const uint32_t blocksY = (mipH + 5U) / 6U;
++      const size_t outSize = static_cast<size_t>(blocksX) * blocksY * 16U;
++
++      AstcMipBlob blob{mipW, mipH, std::vector<uint8_t>(outSize)};
++      void* slices[1] = {curRgba.data()};
++      astcenc_image img{};
++      img.dim_x = mipW;
++      img.dim_y = mipH;
++      img.dim_z = 1;
++      img.data_type = ASTCENC_TYPE_U8;
++      img.data = slices;
++
++      const astcenc_error err = astcenc_compress_image(
++          ctx, &img, &kIdentitySwizzle, blob.blocks.data(), blob.blocks.size(), 0);
++      astcenc_compress_reset(ctx);
++      if (err != ASTCENC_SUCCESS)
++      {
++        astcenc_context_free(ctx);
++        return false;
++      }
++      mips.push_back(std::move(blob));
++
++      if (mipW <= 64U && mipH <= 64U)
++        break;
++
++      const uint32_t nextW = std::max(1U, mipW / 2U);
++      const uint32_t nextH = std::max(1U, mipH / 2U);
++      std::vector<uint8_t> nextRgba(static_cast<size_t>(nextW) * nextH * 4U);
++      for (uint32_t y = 0; y < nextH; ++y)
++      {
++        const uint32_t sy0 = std::min(y * 2U, mipH - 1U);
++        const uint32_t sy1 = std::min(sy0 + 1U, mipH - 1U);
++        const uint8_t* row0 = curRgba.data() + static_cast<size_t>(sy0) * mipW * 4U;
++        const uint8_t* row1 = curRgba.data() + static_cast<size_t>(sy1) * mipW * 4U;
++        uint8_t* dstRow = nextRgba.data() + static_cast<size_t>(y) * nextW * 4U;
++        for (uint32_t x = 0; x < nextW; ++x)
++        {
++          const uint32_t sx0 = std::min(x * 2U, mipW - 1U);
++          const uint32_t sx1 = std::min(sx0 + 1U, mipW - 1U);
++          for (uint32_t c = 0; c < 4U; ++c)
++          {
++            const uint32_t sum = static_cast<uint32_t>(row0[sx0 * 4U + c]) +
++                                 static_cast<uint32_t>(row0[sx1 * 4U + c]) +
++                                 static_cast<uint32_t>(row1[sx0 * 4U + c]) +
++                                 static_cast<uint32_t>(row1[sx1 * 4U + c]);
++            dstRow[x * 4U + c] = static_cast<uint8_t>((sum + 2U) >> 2U);
++          }
++        }
++      }
++      curRgba.swap(nextRgba);
++      mipW = nextW;
++      mipH = nextH;
++    }
++    astcenc_context_free(ctx);
++
++    size_t totalBytes = 24U;
++    for (const auto& m : mips)
++      totalBytes += 12U + m.blocks.size();
++
++    std::vector<uint8_t> outFile(totalBytes);
++    uint8_t* ptr = outFile.data();
++    ptr[0] = 'P';
++    ptr[1] = '6';
++    ptr[2] = '0';
++    ptr[3] = 'A';
++    const uint32_t header[5] = {
++        baseW, baseH, detectedAlpha ? 1U : 0U, static_cast<uint32_t>(mips.size()), 0U};
++    std::memcpy(ptr + 4, header, sizeof(header));
++    ptr += 24;
++    for (const auto& m : mips)
++    {
++      const uint32_t mipHdr[3] = {m.w, m.h, static_cast<uint32_t>(m.blocks.size())};
++      std::memcpy(ptr, mipHdr, sizeof(mipHdr));
++      ptr += 12;
++      std::memcpy(ptr, m.blocks.data(), m.blocks.size());
++      ptr += m.blocks.size();
++    }
++
++    XFILE::CFile file;
++    return file.OpenForWrite(thumbFile, true) &&
++           file.Write(outFile.data(), outFile.size()) == static_cast<ssize_t>(outFile.size());
++  }
++#endif
++
+   unsigned char *thumb = NULL;
+   unsigned int thumbsize=0;
+   IImage* pImage = ImageFactory::CreateLoader(thumbFile);

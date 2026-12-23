@@ -11,7 +11,7 @@ index 8df7fff..b7a97e5 100644
 +  if (region.IsEmpty())
 +    return;
 +
-+  // Piers60: Coalesce nearby overlapping widget focus rects into minimal 4K GPU scissor tiles
++  // Piers60: Coalesce nearby overlapping widget focus rects into minimal GPU scissor tiles
 +  constexpr float kMergeSlopPx = 24.0f;
 +  for (auto& existing : m_markedRegions)
 +  {
@@ -30,28 +30,56 @@ index 8df7fff..b7a97e5 100644
  
  const CDirtyRegionList &CDirtyRegionTracker::GetMarkedRegions() const
 diff --git a/xbmc/guilib/TextureManager.cpp b/xbmc/guilib/TextureManager.cpp
-index 7aad358..b9655c3 100644
+index 7aad358..92427bb 100644
 --- a/xbmc/guilib/TextureManager.cpp
 +++ b/xbmc/guilib/TextureManager.cpp
-@@ -519,12 +519,20 @@ void CGUITextureManager::ReleaseTexture(const std::string& strTextureName, bool
+@@ -216,7 +216,15 @@ bool CTextureMap::IsEmpty() const
+ void CTextureMap::Add(std::unique_ptr<CTexture> texture, int delay)
+ {
+   if (texture)
+-    m_memUsage += sizeof(CTexture) + (texture->GetTextureWidth() * texture->GetTextureHeight() * 4);
++  {
++    // Piers60 V2: Account for true compressed GPU footprint (ASTC 6x6 is ~9x smaller than RGBA8)
++    size_t gpuBytes = static_cast<size_t>(texture->GetPitch()) * texture->GetRows();
++    if (gpuBytes == 0)
++      gpuBytes = static_cast<size_t>(texture->GetTextureWidth()) * texture->GetTextureHeight() * 4U;
++    if (texture->IsMipmapped())
++      gpuBytes = (gpuBytes * 4U) / 3U;
++    m_memUsage += static_cast<unsigned int>(sizeof(CTexture) + gpuBytes);
++  }
+ 
+   m_texture.Add(std::move(texture), delay);
+ }
+@@ -519,13 +527,30 @@ void CGUITextureManager::ReleaseTexture(const std::string& strTextureName, bool
  void CGUITextureManager::FreeUnusedTextures(unsigned int timeDelay)
  {
    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-+  // Piers60: Pinned UI Texture RAM Pool — keep up to 260 released Home/widget textures resident
-+  // in RAM for instant zero-I/O resurrection in Load() while browsing (still frees all on timeDelay == 0).
-+  constexpr size_t kPinnedPoolLimit = 260;
-+  constexpr long long kPinnedRetentionMs = 600000;
++  // Piers60 V2: True 300 MB Byte-Budgeted Pinned UI Texture RAM Pool (GTVS 4K 32-bit safe)
++  // Holds 1,000+ ASTC 6x6 posters + dozens of 1440p/4K fanarts in RAM with zero OOM risk.
++  constexpr size_t kPinnedPoolMaxBytes = 300U * 1024U * 1024U;
++  constexpr long long kPinnedRetentionMs = 900000;
 +  const long long effectiveDelay =
 +      (timeDelay > 0) ? std::max<long long>(timeDelay, kPinnedRetentionMs) : 0;
 +
++  size_t unusedPoolBytes = 0;
++  if (timeDelay > 0)
++  {
++    for (const auto& entry : m_unusedTextures)
++      unusedPoolBytes += entry.first ? entry.first->GetMemoryUsage() : 0U;
++  }
++
++  auto now = std::chrono::steady_clock::now();
    for (auto i = m_unusedTextures.begin(); i != m_unusedTextures.end();)
    {
-     auto now = std::chrono::steady_clock::now();
+-    auto now = std::chrono::steady_clock::now();
      auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - i->second);
-+    const bool overPoolCap = (timeDelay > 0 && m_unusedTextures.size() > kPinnedPoolLimit);
++    const bool overByteBudget = (timeDelay > 0 && unusedPoolBytes > kPinnedPoolMaxBytes);
  
 -    if (duration.count() >= timeDelay)
-+    if (overPoolCap || duration.count() >= effectiveDelay)
++    if (overByteBudget || duration.count() >= effectiveDelay)
      {
++      const size_t freedBytes = i->first ? i->first->GetMemoryUsage() : 0U;
++      unusedPoolBytes = (unusedPoolBytes >= freedBytes) ? (unusedPoolBytes - freedBytes) : 0U;
        delete i->first;
        i = m_unusedTextures.erase(i);
+     }
